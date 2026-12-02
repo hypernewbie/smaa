@@ -299,9 +299,10 @@
  *
  * 4. With SMAA_REPROJECTION, both frames' alpha channels must carry the
  *    velocity magnitude packed by SMAANeighborhoodBlendingPS. The resolve
- *    reduces the previous frame's final blend weight when velocity differs.
+ *    fades the resolve toward the current frame when velocity differs.
  *
- * This resolve averages the virtual 2x2 samples to one output pixel. It
+ * The resolve bilinearly blends four virtual sites (NW, NE, SW, SE) by
+ * 'weight'. Use float2(0.5, 0.5) to average them to one output pixel. It
  * does not by itself render to a larger output image.
  *
  * f) If motion blur is used, you may want to do the edge detection pass
@@ -531,6 +532,11 @@
 #error SMAA_TU4X_PHASE must be 0 or 1
 #endif
 
+// Clamp TU4x history to the current 3x3 in YCoCg.
+#ifndef SMAA_TU4X_HISTORY_CLAMP
+#define SMAA_TU4X_HISTORY_CLAMP 0
+#endif
+
 /**
  * On some compilers, discard cannot be used in vertex shaders. Thus, they need
  * to be compiled separately.
@@ -638,6 +644,14 @@ SamplerState PointSampler { Filter = MIN_MAG_MIP_POINT; AddressU = Clamp; Addres
 
 #if !defined(SMAA_HLSL_3) && !defined(SMAA_HLSL_4) && !defined(SMAA_HLSL_4_1) && !defined(SMAA_GLSL_3) && !defined(SMAA_GLSL_4) && !defined(SMAA_CUSTOM_SL)
 #error you must define the shading language: SMAA_HLSL_*, SMAA_GLSL_* or SMAA_CUSTOM_SL
+#endif
+
+#ifndef SMAA_UNROLL
+#if defined(SMAA_HLSL_3) || defined(SMAA_HLSL_4) || defined(SMAA_HLSL_4_1)
+#define SMAA_UNROLL [unroll]
+#else
+#define SMAA_UNROLL
+#endif
 #endif
 
 //-----------------------------------------------------------------------------
@@ -1371,6 +1385,13 @@ float4 SMAANeighborhoodBlendingPS(float2 texcoord,
 #define SMAA_NEIGHBORHOOD_SOUTH 3
 #endif
 
+#ifndef SMAA_SITE_NORTHWEST
+#define SMAA_SITE_NORTHWEST 0
+#define SMAA_SITE_NORTHEAST 1
+#define SMAA_SITE_SOUTHWEST 2
+#define SMAA_SITE_SOUTHEAST 3
+#endif
+
 #ifndef SMAA_LUMA_FAST
 #define SMAA_LUMA_FAST(c) dot((c), float3(0.2126, 0.7152, 0.0722))
 #endif
@@ -1424,50 +1445,110 @@ float3 SMAADifferentialBlend(float3 neighborhood[4], float3 weights) {
     return (0.5 * weights.z) * color.rgb;
 }
 
+float3 SMAARGBToYCoCg(float3 c) {
+    return float3(
+        dot(c, float3(0.25, 0.5, 0.25)),
+        c.r - c.b,
+        c.g - 0.5 * (c.r + c.b)
+    );
+}
+
+float3 SMAAYCoCgToRGB(float3 c) {
+    float t = c.x - 0.5 * c.z;
+    float g = c.z + t;
+    float b = t - 0.5 * c.y;
+    float r = b + c.y;
+    return max(float3(r, g, b), float3(0.0, 0.0, 0.0));
+}
+
 // 'previousTexcoord' is the current pixel's position in the previous frame,
 // calculated without the subpixel jitter.
 float4 SMAATU4xResolvePS(float2 texcoord,
                          float2 previousTexcoord,
                          float2 inputPixelSize,
+                         float2 weight,
                          SMAATexture2D(currentColorTex),
                          SMAATexture2D(previousColorTex)) {
     float4 currentColor = SMAASampleLevelZeroPoint(currentColorTex, texcoord);
     float4 previousColor = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord);
+    float2 offset = SMAA_TU4X_PHASE == 0 ? -inputPixelSize : inputPixelSize;
+
+#if SMAA_TU4X_HISTORY_CLAMP
+    // Current 3x3, in row order.
+    float3 curr3x3[9];
+    float3 cmin = SMAARGBToYCoCg(currentColor.rgb);
+    float3 cmax = cmin;
+    SMAA_UNROLL
+    for (int dy = -1; dy <= 1; dy++) {
+        SMAA_UNROLL
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            float3 color = SMAASampleLevelZeroPoint(currentColorTex, texcoord + float2(dx, dy) * inputPixelSize).rgb;
+            curr3x3[(dy + 1) * 3 + dx + 1] = color;
+            float3 ycocg = SMAARGBToYCoCg(color);
+            cmin = min(cmin, ycocg);
+            cmax = max(cmax, ycocg);
+        }
+    }
+
+    float3 currentColorX = curr3x3[SMAA_TU4X_PHASE == 0 ? 5 : 3];
+    float3 currentColorY = curr3x3[SMAA_TU4X_PHASE == 0 ? 7 : 1];
+#else
+    float3 currentColorX = SMAASampleLevelZeroPoint(currentColorTex, texcoord - float2(offset.x, 0.0)).rgb;
+    float3 currentColorY = SMAASampleLevelZeroPoint(currentColorTex, texcoord - float2(0.0, offset.y)).rgb;
+#endif
+    float3 previousColorX = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord + float2(offset.x, 0.0)).rgb;
+    float3 previousColorY = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord + float2(0.0, offset.y)).rgb;
+#if SMAA_TU4X_HISTORY_CLAMP
+    previousColor.rgb = SMAAYCoCgToRGB(clamp(SMAARGBToYCoCg(previousColor.rgb), cmin, cmax));
+    previousColorX = SMAAYCoCgToRGB(clamp(SMAARGBToYCoCg(previousColorX), cmin, cmax));
+    previousColorY = SMAAYCoCgToRGB(clamp(SMAARGBToYCoCg(previousColorY), cmin, cmax));
+#endif
+
     float3 neighborhood1[4], neighborhood2[4];
 #if SMAA_TU4X_PHASE == 0
     neighborhood1[SMAA_NEIGHBORHOOD_WEST]  = currentColor.rgb;
-    neighborhood1[SMAA_NEIGHBORHOOD_EAST]  = SMAASampleLevelZeroPoint(currentColorTex, texcoord + float2(inputPixelSize.x, 0.0)).rgb;
-    neighborhood1[SMAA_NEIGHBORHOOD_NORTH] = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord - float2(0.0, inputPixelSize.y)).rgb;
+    neighborhood1[SMAA_NEIGHBORHOOD_EAST]  = currentColorX;
+    neighborhood1[SMAA_NEIGHBORHOOD_NORTH] = previousColorY;
     neighborhood1[SMAA_NEIGHBORHOOD_SOUTH] = previousColor.rgb;
-    neighborhood2[SMAA_NEIGHBORHOOD_WEST]  = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord - float2(inputPixelSize.x, 0.0)).rgb;
+    neighborhood2[SMAA_NEIGHBORHOOD_WEST]  = previousColorX;
     neighborhood2[SMAA_NEIGHBORHOOD_EAST]  = previousColor.rgb;
     neighborhood2[SMAA_NEIGHBORHOOD_NORTH] = currentColor.rgb;
-    neighborhood2[SMAA_NEIGHBORHOOD_SOUTH] = SMAASampleLevelZeroPoint(currentColorTex, texcoord + float2(0.0, inputPixelSize.y)).rgb;
+    neighborhood2[SMAA_NEIGHBORHOOD_SOUTH] = currentColorY;
 #else
-    neighborhood1[SMAA_NEIGHBORHOOD_WEST]  = SMAASampleLevelZeroPoint(currentColorTex, texcoord - float2(inputPixelSize.x, 0.0)).rgb;
+    neighborhood1[SMAA_NEIGHBORHOOD_WEST]  = currentColorX;
     neighborhood1[SMAA_NEIGHBORHOOD_EAST]  = currentColor.rgb;
     neighborhood1[SMAA_NEIGHBORHOOD_NORTH] = previousColor.rgb;
-    neighborhood1[SMAA_NEIGHBORHOOD_SOUTH] = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord + float2(0.0, inputPixelSize.y)).rgb;
+    neighborhood1[SMAA_NEIGHBORHOOD_SOUTH] = previousColorY;
     neighborhood2[SMAA_NEIGHBORHOOD_WEST]  = previousColor.rgb;
-    neighborhood2[SMAA_NEIGHBORHOOD_EAST]  = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord + float2(inputPixelSize.x, 0.0)).rgb;
-    neighborhood2[SMAA_NEIGHBORHOOD_NORTH] = SMAASampleLevelZeroPoint(currentColorTex, texcoord - float2(0.0, inputPixelSize.y)).rgb;
+    neighborhood2[SMAA_NEIGHBORHOOD_EAST]  = previousColorX;
+    neighborhood2[SMAA_NEIGHBORHOOD_NORTH] = currentColorY;
     neighborhood2[SMAA_NEIGHBORHOOD_SOUTH] = currentColor.rgb;
 #endif
     float3 weights = SMAADifferentialBlendWeight(neighborhood1, neighborhood2);
     float3 previousReconstructedColor = SMAADifferentialBlend(neighborhood1, weights);
     float3 currentReconstructedColor = SMAADifferentialBlend(neighborhood2, weights);
-    previousColor.rgb = lerp(previousColor.rgb, previousReconstructedColor, 0.5);
-    currentColor.rgb = lerp(currentColor.rgb, currentReconstructedColor, 0.5);
-#if SMAA_REPROJECTION
-    // Attenuate the previous frame when the velocity changed, so that stale
-    // samples are not blended in. This is the same scheme used by the T2x
-    // temporal resolve (see SMAAResolvePS), and it relies on the velocity
-    // being packed in the alpha channel by SMAANeighborhoodBlendingPS.
-    float delta = abs(currentColor.a * currentColor.a - previousColor.a * previousColor.a) / 5.0;
-    float weight = 0.5 * saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
-    return lerp(currentColor, previousColor, weight);
+    float4 sites[4];
+#if SMAA_TU4X_PHASE == 0
+    sites[SMAA_SITE_NORTHWEST] = currentColor;
+    sites[SMAA_SITE_NORTHEAST] = float4(previousReconstructedColor, previousColor.a);
+    sites[SMAA_SITE_SOUTHWEST] = float4(currentReconstructedColor, currentColor.a);
+    sites[SMAA_SITE_SOUTHEAST] = previousColor;
 #else
-    return 0.5 * (currentColor + previousColor);
+    sites[SMAA_SITE_NORTHWEST] = previousColor;
+    sites[SMAA_SITE_NORTHEAST] = float4(currentReconstructedColor, currentColor.a);
+    sites[SMAA_SITE_SOUTHWEST] = float4(previousReconstructedColor, previousColor.a);
+    sites[SMAA_SITE_SOUTHEAST] = currentColor;
+#endif
+    float4 color = lerp(lerp(sites[SMAA_SITE_NORTHWEST], sites[SMAA_SITE_NORTHEAST], weight.x),
+                        lerp(sites[SMAA_SITE_SOUTHWEST], sites[SMAA_SITE_SOUTHEAST], weight.x), weight.y);
+#if SMAA_REPROJECTION
+    // Fade to the current sample when the packed velocity changes.
+    float delta = abs(currentColor.a * currentColor.a - previousColor.a * previousColor.a) / 5.0;
+    float historyWeight = saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
+    return lerp(currentColor, color, historyWeight);
+#else
+    return color;
 #endif
 }
 

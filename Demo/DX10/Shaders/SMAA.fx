@@ -242,7 +242,7 @@ float4 DX10_SMAATU4xResolvePS(float4 position : SV_POSITION,
         previousTexcoord -= SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, texcoord));
         #endif
         if (all(previousTexcoord >= tu4xBounds.xy) && all(previousTexcoord < tu4xBounds.zw))
-            return SMAATU4xResolvePS(texcoord, previousTexcoord, SMAA_RT_METRICS.xy, colorTex, colorTexPrev);
+            return SMAATU4xResolvePS(texcoord, previousTexcoord, SMAA_RT_METRICS.xy, float2(0.5, 0.5), colorTex, colorTexPrev);
     }
     return SMAASampleLevelZeroPoint(colorTex, texcoord);
 }
