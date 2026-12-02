@@ -1906,8 +1906,13 @@ void SMAATU4xUpscaleCS(uint2 group, uint2 thread, float4 bounds,
     uint src = inputSize[axis], dst = outputSize[axis];
     uint2 pixel = 8 * group + thread;
     uint begin = 8 * group[axis];
-    uint first = begin * src / dst;
-    uint last = (min(begin + 8, dst) * src - 1) / dst;
+    uint end = min(begin + 8, dst);
+    // Cover at least one reconstructed subsample when magnifying.
+    uint span = max(2 * src, dst);
+    uint lo = (4 * begin + 2) * src;
+    uint hi = (4 * end - 2) * src;
+    uint first = (max(lo, span) - span) / (4 * dst);
+    uint last = min((hi + span - 1) / (4 * dst), src - 1);
     uint row = thread[1 - axis];
     float2 texel = 1.0 / float2(inputSize);
 
@@ -1941,7 +1946,7 @@ void SMAATU4xUpscaleCS(uint2 group, uint2 thread, float4 bounds,
     uint center = (2 * pixel[axis] + 1) * src;
     uint i = center / dst - 2 * first;
     uint phase = center % dst;
-    float2 weight = max(float(src) - float2(phase, dst - phase), 0.0) / (2.0 * src);
+    float2 weight = max(0.5 * span - float2(phase, dst - phase), 0.0) / span;
     float4 color = SMAATU4xSubsamples[row][i];
     float4 left = SMAATU4xSubsamples[row][max(i, 1u) - 1];
     float4 right = SMAATU4xSubsamples[row][min(i + 1, 2 * (last - first) + 1)];
