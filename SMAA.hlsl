@@ -434,6 +434,51 @@
 #endif
 
 /**
+ * SMAA_FILMIC enables the Filmic resolve. It blends the current frame with
+ * an accumulated history, reprojected by the velocity. The history keeps its
+ * own accumulated content, so its weight comes from a convergence time.
+ *
+ * This is the temporal filter of Filmic SMAA, by Jorge Jimenez. The
+ * neighborhood clamp, the exponential history and the Catmull-Rom
+ * resampling follow that talk.
+ *
+ * It needs a velocity buffer, and a history target that the caller writes
+ * back every frame. Give that target floating point color. An 8 bit history
+ * loses precision at every step of the accumulation.
+ */
+#ifndef SMAA_FILMIC
+#define SMAA_FILMIC 0
+#endif
+
+/**
+ * SMAA_FILMIC_TIME is the convergence time of the Filmic resolve, in
+ * seconds. It is the time the history takes to decay to 1/e of its weight. A
+ * longer time keeps more of the history, which sharpens static detail and
+ * smears moving detail.
+ *
+ * The blend weight is exp(-frameDuration / SMAA_FILMIC_TIME), so the filter
+ * converges at the same rate whatever the frame rate. The talk gives the
+ * rule and no value, so 0.2 is a chosen default.
+ *
+ * Range: [0.01, 3.5]
+ */
+#ifndef SMAA_FILMIC_TIME
+#define SMAA_FILMIC_TIME 0.2
+#endif
+
+/**
+ * SMAA_FILMIC_CLAMP limits the reprojected history to the range of the
+ * current 3x3 neighborhood, so stale color cannot survive a frame where the
+ * pixel changed. The range is the minimum and the maximum of that
+ * neighborhood, per channel.
+ *
+ * Range: [0, 1]
+ */
+#ifndef SMAA_FILMIC_CLAMP
+#define SMAA_FILMIC_CLAMP 1
+#endif
+
+/**
  * If there is an neighbor edge that has SMAA_LOCAL_CONTRAST_FACTOR times
  * bigger contrast than current edge, current edge will be discarded.
  *
@@ -1585,6 +1630,103 @@ float4 SMAAResolvePS(float2 texcoord,
     float4 previous = SMAASamplePoint(previousColorTex, texcoord);
     return lerp(current, previous, 0.5);
     #endif
+}
+
+//----------------------------------------------------------------------------
+// Filmic Resolve Pixel Shader (Optional Pass)
+
+/**
+ * Samples the history with a Catmull-Rom spline. The spline has negative
+ * lobes, so it sharpens the read. That matters because the history is a
+ * running average, and a point read of it is a plain average.
+ *
+ * The spline is separable, so it takes five bilinear fetches. The four
+ * corner taps pair one outer position with one inner position on each axis,
+ * and the center tap takes the inner position on both.
+ *
+ * One of the taps has to be bilinear. The inner tap sits between two
+ * texels, at texPos1 + w2 / w12, so that it returns the blend of the two
+ * inner texels in the proportion the inner weights ask for. A point tap
+ * there returns one texel, and the spline is lost.
+ */
+float4 SMAAFilmicSample(SMAATexture2D(historyTex), float2 uv) {
+    float2 texel = SMAA_RT_METRICS.xy;
+    uv = clamp(uv, 0.5 * texel, 1.0 - 0.5 * texel);
+
+    float2 samplePos = uv / texel - 0.5;
+    float2 texPos1 = floor(samplePos);
+    float2 f = samplePos - texPos1;
+
+    // The Catmull-Rom weights of one axis:
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    // The inner position carries the middle two weights:
+    float2 w12 = w1 + w2;
+    float2 texPos0 = texPos1 - 1.0;
+    float2 texPos3 = texPos1 + 2.0;
+    float2 texPos12 = texPos1 + w2 / max(w12, 1e-8);
+
+    float2 uv0 = clamp((texPos0 + 0.5) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+    float2 uv3 = clamp((texPos3 + 0.5) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+    float2 uv12 = clamp((texPos12 + 0.5) * texel, 0.5 * texel, 1.0 - 0.5 * texel);
+
+    float4 history = SMAASampleLevelZero(historyTex, float2(uv12.x, uv0.y)) * (w12.x * w0.y);
+    history += SMAASampleLevelZero(historyTex, float2(uv0.x, uv12.y)) * (w0.x * w12.y);
+    history += SMAASampleLevelZero(historyTex, uv12) * (w12.x * w12.y);
+    history += SMAASampleLevelZero(historyTex, float2(uv3.x, uv12.y)) * (w3.x * w12.y);
+    history += SMAASampleLevelZero(historyTex, float2(uv12.x, uv3.y)) * (w12.x * w3.y);
+
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return history / max(weight, 1e-5);
+}
+
+/**
+ * Blends the current frame with the accumulated history. The history is
+ * reprojected by the velocity, so it lands where the pixel used to be. The
+ * caller writes the result back into the history target, so the next frame
+ * blends against the accumulated content.
+ *
+ * The caller must pass the frame duration in seconds.
+ */
+float4 SMAAFilmicResolvePS(float2 texcoord,
+                             float frameDuration,
+                             SMAATexture2D(currentColorTex),
+                             SMAATexture2D(historyColorTex),
+                             SMAATexture2D(velocityTex)) {
+    // Velocity is assumed to be calculated for motion blur, so we need to
+    // inverse it for reprojection:
+    float2 velocity = -SMAA_DECODE_VELOCITY(SMAASamplePoint(velocityTex, texcoord).rg);
+
+    float4 current = SMAASamplePoint(currentColorTex, texcoord);
+
+    // Reproject the history and fetch it:
+    float4 history = SMAAFilmicSample(historyColorTex, texcoord + velocity);
+
+    // Clamp the history to the current neighborhood, so stale color cannot
+    // survive a frame where the pixel changed:
+    #if SMAA_FILMIC_CLAMP
+    float3 low = current.rgb;
+    float3 high = current.rgb;
+    [unroll]
+    for (int y = -1; y <= 1; y++) {
+        [unroll]
+        for (int x = -1; x <= 1; x++) {
+            float3 neighbor = SMAASamplePoint(currentColorTex,
+                                             texcoord + float2(x, y) * SMAA_RT_METRICS.xy).rgb;
+            low = min(low, neighbor);
+            high = max(high, neighbor);
+        }
+    }
+    history.rgb = clamp(history.rgb, low, high);
+    #endif
+
+    // The history weight decays exponentially with the frame duration:
+    float weight = exp(-frameDuration / SMAA_FILMIC_TIME);
+
+    return lerp(current, history, weight);
 }
 
 //-----------------------------------------------------------------------------
