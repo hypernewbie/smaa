@@ -466,6 +466,11 @@
 #define SMAA_FILMIC_TIME 0.2
 #endif
 
+// HDR ceiling representable in R11G11B10F and RGBA16F.
+#ifndef SMAA_FILMIC_MAX_COLOR
+#define SMAA_FILMIC_MAX_COLOR 49152.0
+#endif
+
 /**
  * SMAA_FILMIC_CLAMP limits the reprojected history to the range of the
  * current 3x3 neighborhood. Each channel uses its own minimum and maximum.
@@ -1657,6 +1662,10 @@ float4 SMAAResolvePS(float2 texcoord,
 // Filmic Resolve Pixel Shader (Optional Pass)
 
 #if SMAA_FILMIC
+float4 SMAAFilmicClampColor(float4 color) {
+    return float4(clamp(color.rgb, 0.0, SMAA_FILMIC_MAX_COLOR), color.a);
+}
+
 /**
  * Approximates Catmull-Rom history reconstruction with five bilinear taps.
  * The middle two weights on each axis share one bilinear sample position.
@@ -1719,7 +1728,7 @@ float4 SMAAFilmicResolvePS(float2 texcoord,
     // inverse it for reprojection:
     float2 velocity = -SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, texcoord).rg);
 
-    float4 current = SMAASampleLevelZeroPoint(currentColorTex, texcoord);
+    float4 current = SMAAFilmicClampColor(SMAASampleLevelZeroPoint(currentColorTex, texcoord));
     float2 historyUv = texcoord + velocity;
     if (!(historyUv.x >= 0.0 && historyUv.x <= 1.0 &&
           historyUv.y >= 0.0 && historyUv.y <= 1.0))
@@ -1748,7 +1757,7 @@ float4 SMAAFilmicResolvePS(float2 texcoord,
     weight *= saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
     #endif
 
-    float4 history = SMAAFilmicSample(historyColorTex, historyUv);
+    float4 history = SMAAFilmicClampColor(SMAAFilmicSample(historyColorTex, historyUv));
 
     // Clamp history RGB to the current neighborhood:
     #if SMAA_FILMIC_CLAMP
