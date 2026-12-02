@@ -458,16 +458,21 @@
  *
  * The blend weight is exp(-frameDuration / SMAA_FILMIC_TIME), so the filter
  * converges at the same rate whatever the frame rate. The talk gives the
- * rule and no value, so 0.2 is a chosen default.
+ * rule and no value, so 0.15 is a chosen default.
  *
  * Range: [0.01, 3.5]
  */
 #ifndef SMAA_FILMIC_TIME
-#define SMAA_FILMIC_TIME 0.2
+#define SMAA_FILMIC_TIME 0.15
+#endif
+
+// Maximum convergence time in seconds for flickering pixels.
+#ifndef SMAA_FILMIC_TIME_MAX
+#define SMAA_FILMIC_TIME_MAX 0.25
 #endif
 
 // Track spatial contrast in history alpha. Low temporal contrast resets history;
-// changing spatial contrast extends convergence up to twice SMAA_FILMIC_TIME.
+// changing spatial contrast extends convergence up to SMAA_FILMIC_TIME_MAX.
 #ifndef SMAA_FILMIC_CONTRAST
 #define SMAA_FILMIC_CONTRAST 0
 #endif
@@ -1753,7 +1758,7 @@ float4 SMAAFilmicBlend(float2 texcoord, float frameDuration, float weight,
     if (temporal == 0.0)
         return current;
     float flicker = abs(current.a - saturate(history.a));
-    convergenceTime *= lerp(temporal, 2.0, flicker);
+    convergenceTime = lerp(SMAA_FILMIC_TIME * temporal, SMAA_FILMIC_TIME_MAX, flicker);
     #endif
     weight *= exp(-frameDuration / convergenceTime);
 
