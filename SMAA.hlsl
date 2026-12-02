@@ -1698,18 +1698,12 @@ float4 SMAAFilmicSample(SMAATexture2D(historyTex), float2 uv) {
 }
 
 /**
- * Blends the current frame with the accumulated history. The history is
- * reprojected by the velocity, so it lands where the pixel used to be. The
- * caller writes the result back into the history target, so the next frame
- * blends against the accumulated content. A landing point off the screen
- * has no history.
+ * Pass frameDuration in seconds. Sample history with linear clamp-to-edge.
+ * Use the resolve output as history for the next frame. Seed history from
+ * current color on the first frame and after cuts.
  *
- * Pass the frame duration in seconds and use linear, clamp-to-edge history
- * sampling. Seed history from the first current frame and after a cut.
- * With SMAA_REPROJECTION, keep the speed packed by
- * SMAANeighborhoodBlendingPS in the alpha of both color buffers. The output
- * retains the current alpha. As in SMAAResolvePS, this test compares speed
- * magnitudes only.
+ * With SMAA_REPROJECTION, the resolve compares the speeds packed by
+ * SMAANeighborhoodBlendingPS and keeps the current alpha.
  */
 float4 SMAAFilmicResolvePS(float2 texcoord,
                              float frameDuration,
