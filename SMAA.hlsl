@@ -301,9 +301,14 @@
  *    velocity magnitude packed by SMAANeighborhoodBlendingPS. The resolve
  *    fades the resolve toward the current frame when velocity differs.
  *
- * The resolve bilinearly blends four virtual sites (NW, NE, SW, SE) by
- * 'weight'. Use float2(0.5, 0.5) to average them to one output pixel. It
- * does not by itself render to a larger output image.
+ * Use float2(0.5, 0.5) for 'weight' to average the four TU4x subsamples.
+ *
+ * 5. To upscale along one axis, use SMAATU4xUpscaleCS instead of the pixel
+ *    resolve (HLSL cs_5_0 or later). Keep the other axis at output resolution.
+ *    Bind the current and saved neighborhood blending results with a point
+ *    clamp sampler and dispatch ceil(outputWidth / 8) by ceil(outputHeight / 8)
+ *    groups. Pass UV bounds (0, 0, 1, 1) for full-frame history or zero bounds
+ *    on the first frame and after cuts. See Demo/DX11/Shaders/SMAATU4xUpscale.hlsl.
  *
  * f) If motion blur is used, you may want to do the edge detection pass
  *    together with motion blur. This has two advantages:
@@ -631,6 +636,9 @@
 #endif
 #ifndef SMAA_INCLUDE_PS
 #define SMAA_INCLUDE_PS 1
+#endif
+#ifndef SMAA_INCLUDE_CS
+#define SMAA_INCLUDE_CS 0
 #endif
 
 //-----------------------------------------------------------------------------
@@ -1460,6 +1468,9 @@ float4 SMAANeighborhoodBlendingPS(float2 texcoord,
     }
 }
 
+#endif // SMAA_INCLUDE_PS
+
+#if SMAA_INCLUDE_PS || SMAA_INCLUDE_CS
 //-----------------------------------------------------------------------------
 // Temporal Upsampling (Optional)
 
@@ -1546,15 +1557,13 @@ float3 SMAAYCoCgToRGB(float3 c) {
     return max(float3(r, g, b), float3(0.0, 0.0, 0.0));
 }
 
-// 'previousTexcoord' is the current pixel's position in the previous frame,
-// calculated without the subpixel jitter.
-float4 SMAATU4xResolvePS(float2 texcoord,
-                         float2 previousTexcoord,
-                         float2 inputPixelSize,
-                         float2 weight,
-                         SMAATexture2D(currentColorTex),
-                         SMAATexture2D(previousColorTex)) {
-    float4 currentColor = SMAASampleLevelZeroPoint(currentColorTex, texcoord);
+float SMAAReconstructTU4xSubsamples(float2 texcoord,
+                                    float2 previousTexcoord,
+                                    float2 inputPixelSize,
+                                    float4 currentColor,
+                                    SMAATexture2D(currentColorTex),
+                                    SMAATexture2D(previousColorTex),
+                                    out float4 subsamples[4]) {
     float4 previousColor = SMAASampleLevelZeroPoint(previousColorTex, previousTexcoord);
     float2 offset = SMAA_TU4X_PHASE == 0 ? -inputPixelSize : inputPixelSize;
 
@@ -1613,28 +1622,44 @@ float4 SMAATU4xResolvePS(float2 texcoord,
     float3 weights = SMAADifferentialBlendWeight(neighborhood1, neighborhood2);
     float3 previousReconstructedColor = SMAADifferentialBlend(neighborhood1, weights);
     float3 currentReconstructedColor = SMAADifferentialBlend(neighborhood2, weights);
-    float4 sites[4];
 #if SMAA_TU4X_PHASE == 0
-    sites[SMAA_SITE_NORTHWEST] = currentColor;
-    sites[SMAA_SITE_NORTHEAST] = float4(previousReconstructedColor, previousColor.a);
-    sites[SMAA_SITE_SOUTHWEST] = float4(currentReconstructedColor, currentColor.a);
-    sites[SMAA_SITE_SOUTHEAST] = previousColor;
+    subsamples[SMAA_SITE_NORTHWEST] = currentColor;
+    subsamples[SMAA_SITE_NORTHEAST] = float4(previousReconstructedColor, previousColor.a);
+    subsamples[SMAA_SITE_SOUTHWEST] = float4(currentReconstructedColor, currentColor.a);
+    subsamples[SMAA_SITE_SOUTHEAST] = previousColor;
 #else
-    sites[SMAA_SITE_NORTHWEST] = previousColor;
-    sites[SMAA_SITE_NORTHEAST] = float4(currentReconstructedColor, currentColor.a);
-    sites[SMAA_SITE_SOUTHWEST] = float4(previousReconstructedColor, previousColor.a);
-    sites[SMAA_SITE_SOUTHEAST] = currentColor;
+    subsamples[SMAA_SITE_NORTHWEST] = previousColor;
+    subsamples[SMAA_SITE_NORTHEAST] = float4(currentReconstructedColor, currentColor.a);
+    subsamples[SMAA_SITE_SOUTHWEST] = float4(previousReconstructedColor, previousColor.a);
+    subsamples[SMAA_SITE_SOUTHEAST] = currentColor;
 #endif
-    float4 color = lerp(lerp(sites[SMAA_SITE_NORTHWEST], sites[SMAA_SITE_NORTHEAST], weight.x),
-                        lerp(sites[SMAA_SITE_SOUTHWEST], sites[SMAA_SITE_SOUTHEAST], weight.x), weight.y);
 #if SMAA_REPROJECTION
     // Fade to the current sample when the packed velocity changes.
     float delta = abs(currentColor.a * currentColor.a - previousColor.a * previousColor.a) / 5.0;
-    float historyWeight = saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
-    return lerp(currentColor, color, historyWeight);
+    return saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
 #else
-    return color;
+    return 1.0;
 #endif
+}
+#endif // SMAA_INCLUDE_PS || SMAA_INCLUDE_CS
+
+#if SMAA_INCLUDE_PS
+// 'previousTexcoord' is the current pixel's position in the previous frame,
+// calculated without the subpixel jitter.
+float4 SMAATU4xResolvePS(float2 texcoord,
+                         float2 previousTexcoord,
+                         float2 inputPixelSize,
+                         float2 weight,
+                         SMAATexture2D(currentColorTex),
+                         SMAATexture2D(previousColorTex)) {
+    float4 currentColor = SMAASampleLevelZeroPoint(currentColorTex, texcoord);
+    float4 subsamples[4];
+    float historyWeight = SMAAReconstructTU4xSubsamples(texcoord, previousTexcoord, inputPixelSize, currentColor,
+                                                        SMAATexturePass2D(currentColorTex),
+                                                        SMAATexturePass2D(previousColorTex), subsamples);
+    float4 color = lerp(lerp(subsamples[SMAA_SITE_NORTHWEST], subsamples[SMAA_SITE_NORTHEAST], weight.x),
+                        lerp(subsamples[SMAA_SITE_SOUTHWEST], subsamples[SMAA_SITE_SOUTHEAST], weight.x), weight.y);
+    return lerp(currentColor, color, historyWeight);
 }
 
 //-----------------------------------------------------------------------------
@@ -1865,3 +1890,64 @@ void SMAASeparatePS(float4 position,
 
 //-----------------------------------------------------------------------------
 #endif // SMAA_INCLUDE_PS
+
+#if SMAA_INCLUDE_CS
+// Eight output pixels can overlap nine source texels along the upscale axis.
+groupshared float4 SMAATU4xSubsamples[8][18];
+
+void SMAATU4xUpscaleCS(uint2 group, uint2 thread, float4 bounds,
+                       SMAATexture2D(currentColorTex),
+                       SMAATexture2D(previousColorTex),
+                       #if SMAA_REPROJECTION
+                       SMAATexture2D(velocityTex),
+                       #endif
+                       RWTexture2D<float4> outputTex) {
+    uint2 inputSize, outputSize;
+    currentColorTex.GetDimensions(inputSize.x, inputSize.y);
+    outputTex.GetDimensions(outputSize.x, outputSize.y);
+    uint axis = inputSize.y != outputSize.y ? 1 : 0;
+    uint src = inputSize[axis], dst = outputSize[axis];
+    uint2 pixel = 8 * group + thread;
+    uint begin = 8 * group[axis];
+    uint first = begin * src / dst;
+    uint last = (min(begin + 8, dst) * src - 1) / dst;
+    uint row = thread[1 - axis];
+    float2 texel = 1.0 / float2(inputSize);
+
+    for (uint cell = first + thread[axis]; cell <= last; cell += 8) {
+        uint2 coord = axis == 0 ? uint2(cell, pixel.y) : uint2(pixel.x, cell);
+        float2 uv = (float2(coord) + 0.5) * texel;
+        float4 current = SMAASampleLevelZeroPoint(currentColorTex, uv);
+        float4 a = current, b = current;
+        float2 previousUV = uv;
+        #if SMAA_REPROJECTION
+        previousUV -= SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, uv));
+        #endif
+        if (all(uv >= bounds.xy) && all(uv < bounds.zw) &&
+            all(previousUV >= bounds.xy) && all(previousUV < bounds.zw)) {
+            float4 subsamples[4];
+            float weight = SMAAReconstructTU4xSubsamples(uv, previousUV, texel, current,
+                                                         SMAATexturePass2D(currentColorTex),
+                                                         SMAATexturePass2D(previousColorTex), subsamples);
+            float4 ne = subsamples[SMAA_SITE_NORTHEAST], sw = subsamples[SMAA_SITE_SOUTHWEST];
+            a = lerp(current, 0.5 * (subsamples[SMAA_SITE_NORTHWEST] + (axis == 0 ? sw : ne)), weight);
+            b = lerp(current, 0.5 * (subsamples[SMAA_SITE_SOUTHEAST] + (axis == 0 ? ne : sw)), weight);
+        }
+        uint i = 2 * (cell - first);
+        SMAATU4xSubsamples[row][i] = a;
+        SMAATU4xSubsamples[row][i + 1] = b;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(pixel >= outputSize)) return;
+
+    // Box coverage on either side of the subsample containing the pixel center.
+    uint center = (2 * pixel[axis] + 1) * src;
+    uint i = center / dst - 2 * first;
+    uint phase = center % dst;
+    float2 weight = max(float(src) - float2(phase, dst - phase), 0.0) / (2.0 * src);
+    float4 color = SMAATU4xSubsamples[row][i];
+    float4 left = SMAATU4xSubsamples[row][max(i, 1u) - 1];
+    float4 right = SMAATU4xSubsamples[row][min(i + 1, 2 * (last - first) + 1)];
+    outputTex[pixel] = color + (left - color) * weight.x + (right - color) * weight.y;
+}
+#endif // SMAA_INCLUDE_CS
