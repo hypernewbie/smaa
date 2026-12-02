@@ -466,6 +466,15 @@
 #define SMAA_FILMIC_TIME 0.2
 #endif
 
+// Track spatial contrast in history alpha. Low temporal contrast resets history;
+// changing spatial contrast extends convergence up to twice SMAA_FILMIC_TIME.
+#ifndef SMAA_FILMIC_CONTRAST
+#define SMAA_FILMIC_CONTRAST 0
+#endif
+#ifndef SMAA_FILMIC_LUMA
+#define SMAA_FILMIC_LUMA float3(0.2126, 0.7152, 0.0722)
+#endif
+
 // HDR ceiling representable in R11G11B10F and RGBA16F.
 #ifndef SMAA_FILMIC_MAX_COLOR
 #define SMAA_FILMIC_MAX_COLOR 49152.0
@@ -1662,8 +1671,37 @@ float4 SMAAResolvePS(float2 texcoord,
 // Filmic Resolve Pixel Shader (Optional Pass)
 
 #if SMAA_FILMIC
+#if SMAA_FILMIC_CONTRAST && SMAA_REPROJECTION
+#error Filmic contrast and packed velocity both require history alpha.
+#endif
+
 float4 SMAAFilmicClampColor(float4 color) {
     return float4(clamp(color.rgb, 0.0, SMAA_FILMIC_MAX_COLOR), color.a);
+}
+
+#if SMAA_FILMIC_CONTRAST
+float SMAAFilmicContrast(float a, float b) {
+    return smoothstep(0.02, 0.25, abs(a - b) / max(max(a, b), 1.0));
+}
+#endif
+
+float4 SMAAFilmicCurrent(SMAATexture2D(colorTex), float2 uv) {
+    float4 color = SMAAFilmicClampColor(SMAASampleLevelZeroPoint(colorTex, uv));
+    #if SMAA_FILMIC_CONTRAST
+    float low = dot(color.rgb, SMAA_FILMIC_LUMA);
+    float high = low;
+    for (int y = -1; y <= 1; y += 2) {
+        for (int x = -1; x <= 1; x += 2) {
+            float2 offset = 0.5 * float2(x, y) * SMAA_RT_METRICS.xy;
+            float4 neighbor = SMAAFilmicClampColor(SMAASampleLevelZero(colorTex, uv + offset));
+            float luma = dot(neighbor.rgb, SMAA_FILMIC_LUMA);
+            low = min(low, luma);
+            high = max(high, luma);
+        }
+    }
+    color.a = SMAAFilmicContrast(low, high);
+    #endif
+    return color;
 }
 
 /**
@@ -1706,58 +1744,18 @@ float4 SMAAFilmicSample(SMAATexture2D(historyTex), float2 uv) {
     return history / max(weight, 1e-5);
 }
 
-/**
- * Pass frameDuration in seconds. Sample history with linear clamp-to-edge.
- * Use the resolve output as history for the next frame. Seed history from
- * current color on the first frame and after cuts.
- *
- * With SMAA_REPROJECTION, the resolve compares the speeds packed by
- * SMAANeighborhoodBlendingPS and keeps the current alpha.
- */
-float4 SMAAFilmicResolvePS(float2 texcoord,
-                             float frameDuration,
-                             SMAATexture2D(currentColorTex),
-                             SMAATexture2D(historyColorTex),
-                             SMAATexture2D(velocityTex)
-                             #if SMAA_FILMIC_DEPTH_TEST
-                             , SMAATexture2D(depthTex)
-                             , SMAATexture2D(prevDepthTex)
-                             #endif
-                             ) {
-    // Velocity is assumed to be calculated for motion blur, so we need to
-    // inverse it for reprojection:
-    float2 velocity = -SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, texcoord).rg);
-
-    float4 current = SMAAFilmicClampColor(SMAASampleLevelZeroPoint(currentColorTex, texcoord));
-    float2 historyUv = texcoord + velocity;
-    if (!(historyUv.x >= 0.0 && historyUv.x <= 1.0 &&
-          historyUv.y >= 0.0 && historyUv.y <= 1.0))
+float4 SMAAFilmicBlend(float2 texcoord, float frameDuration, float weight,
+                       float4 current, float4 history, SMAATexture2D(currentColorTex)) {
+    history = SMAAFilmicClampColor(history);
+    float convergenceTime = SMAA_FILMIC_TIME;
+    #if SMAA_FILMIC_CONTRAST
+    float temporal = SMAAFilmicContrast(dot(current.rgb, SMAA_FILMIC_LUMA), dot(history.rgb, SMAA_FILMIC_LUMA));
+    if (temporal == 0.0)
         return current;
-
-    #if SMAA_FILMIC_DEPTH_TEST
-    float depth = SMAASampleLevelZeroPoint(depthTex, texcoord).r;
-    float previousDepth = SMAASampleLevelZeroPoint(prevDepthTex, historyUv).r;
-    float nearestDepth = min(depth, previousDepth);
-    SMAA_BRANCH
-    if (!(nearestDepth > 0.0 &&
-          abs(previousDepth - depth) <= SMAA_FILMIC_DEPTH_TOLERANCE * nearestDepth))
-        return current;
+    float flicker = abs(current.a - saturate(history.a));
+    convergenceTime *= lerp(temporal, 2.0, flicker);
     #endif
-
-    float weight = exp(-frameDuration / SMAA_FILMIC_TIME);
-    #if SMAA_REPROJECTION
-    float2 speedUv = historyUv;
-    #if defined(SMAA_HLSL_3) || defined(SMAA_GLSL_3) || defined(SMAA_GLSL_4)
-    // Read the nearest alpha when point and linear reads share a sampler:
-    float2 texel = SMAA_RT_METRICS.xy;
-    speedUv = min((floor(historyUv / texel) + 0.5) * texel, 1.0 - 0.5 * texel);
-    #endif
-    float previousSpeed = SMAASampleLevelZeroPoint(historyColorTex, speedUv).a;
-    float delta = abs(current.a * current.a - previousSpeed * previousSpeed) / 5.0;
-    weight *= saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
-    #endif
-
-    float4 history = SMAAFilmicClampColor(SMAAFilmicSample(historyColorTex, historyUv));
+    weight *= exp(-frameDuration / convergenceTime);
 
     // Clamp history RGB to the current neighborhood:
     #if SMAA_FILMIC_CLAMP
@@ -1782,11 +1780,66 @@ float4 SMAAFilmicResolvePS(float2 texcoord,
     history.rgb = clamp(history.rgb, low, high);
     #endif
 
-    #if SMAA_REPROJECTION
+    #if SMAA_REPROJECTION || SMAA_FILMIC_CONTRAST
     return float4(lerp(current.rgb, history.rgb, weight), current.a);
     #else
     return lerp(current, history, weight);
     #endif
+}
+
+/**
+ * Pass frameDuration in seconds. Sample history with linear clamp-to-edge.
+ * Use the resolve output as history for the next frame. Seed history from
+ * SMAAFilmicCurrent on the first frame and after cuts.
+ *
+ * With SMAA_REPROJECTION, the resolve compares the speeds packed by
+ * SMAANeighborhoodBlendingPS and keeps the current alpha.
+ */
+float4 SMAAFilmicResolvePS(float2 texcoord,
+                             float frameDuration,
+                             SMAATexture2D(currentColorTex),
+                             SMAATexture2D(historyColorTex),
+                             SMAATexture2D(velocityTex)
+                             #if SMAA_FILMIC_DEPTH_TEST
+                             , SMAATexture2D(depthTex)
+                             , SMAATexture2D(prevDepthTex)
+                             #endif
+                             ) {
+    // Velocity is assumed to be calculated for motion blur, so we need to
+    // inverse it for reprojection:
+    float2 velocity = -SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, texcoord).rg);
+
+    float4 current = SMAAFilmicCurrent(SMAATexturePass2D(currentColorTex), texcoord);
+    float2 historyUv = texcoord + velocity;
+    if (!(historyUv.x >= 0.0 && historyUv.x <= 1.0 &&
+          historyUv.y >= 0.0 && historyUv.y <= 1.0))
+        return current;
+
+    #if SMAA_FILMIC_DEPTH_TEST
+    float depth = SMAASampleLevelZeroPoint(depthTex, texcoord).r;
+    float previousDepth = SMAASampleLevelZeroPoint(prevDepthTex, historyUv).r;
+    float nearestDepth = min(depth, previousDepth);
+    SMAA_BRANCH
+    if (!(nearestDepth > 0.0 &&
+          abs(previousDepth - depth) <= SMAA_FILMIC_DEPTH_TOLERANCE * nearestDepth))
+        return current;
+    #endif
+
+    float weight = 1.0;
+    #if SMAA_REPROJECTION
+    float2 speedUv = historyUv;
+    #if defined(SMAA_HLSL_3) || defined(SMAA_GLSL_3) || defined(SMAA_GLSL_4)
+    // Read the nearest alpha when point and linear reads share a sampler:
+    float2 texel = SMAA_RT_METRICS.xy;
+    speedUv = min((floor(historyUv / texel) + 0.5) * texel, 1.0 - 0.5 * texel);
+    #endif
+    float previousSpeed = SMAASampleLevelZeroPoint(historyColorTex, speedUv).a;
+    float delta = abs(current.a * current.a - previousSpeed * previousSpeed) / 5.0;
+    weight = saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
+    #endif
+
+    float4 history = SMAAFilmicSample(SMAATexturePass2D(historyColorTex), historyUv);
+    return SMAAFilmicBlend(texcoord, frameDuration, weight, current, history, SMAATexturePass2D(currentColorTex));
 }
 #endif
 
