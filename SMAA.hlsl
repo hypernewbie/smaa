@@ -468,14 +468,35 @@
 
 /**
  * SMAA_FILMIC_CLAMP limits the reprojected history to the range of the
- * current 3x3 neighborhood, so stale color cannot survive a frame where the
- * pixel changed. The range is the minimum and the maximum of that
- * neighborhood, per channel.
+ * current 3x3 neighborhood. Each channel uses its own minimum and maximum.
  *
  * Range: [0, 1]
  */
 #ifndef SMAA_FILMIC_CLAMP
 #define SMAA_FILMIC_CLAMP 1
+#endif
+
+/**
+ * SMAA_FILMIC_DEPTH_TEST compares current and previous depth as described
+ * in the Filmic SMAA talk. Point sample both textures as positive linear
+ * view depth in the same units. A depth mismatch rejects history.
+ * For jittered input, supply nearest-to-camera depth from each frame's
+ * local neighborhoods, for example a half-resolution nearest-depth buffer.
+ * The test does not compensate depth for camera or object motion.
+ */
+#ifndef SMAA_FILMIC_DEPTH_TEST
+#define SMAA_FILMIC_DEPTH_TEST 0
+#endif
+
+/**
+ * SMAA_FILMIC_DEPTH_TOLERANCE is the maximum accepted depth difference,
+ * relative to the nearer depth. Tune it for expected depth changes on
+ * continuous surfaces.
+ *
+ * Range: [0, 1]
+ */
+#ifndef SMAA_FILMIC_DEPTH_TOLERANCE
+#define SMAA_FILMIC_DEPTH_TOLERANCE 0.03
 #endif
 
 /**
@@ -1635,19 +1656,12 @@ float4 SMAAResolvePS(float2 texcoord,
 //----------------------------------------------------------------------------
 // Filmic Resolve Pixel Shader (Optional Pass)
 
+#if SMAA_FILMIC
 /**
- * Samples the history with a Catmull-Rom spline. The spline has negative
- * lobes, so it sharpens the read. That matters because the history is a
- * running average, and a point read of it is a plain average.
- *
- * The spline is separable, so it takes five bilinear fetches. The four
- * corner taps pair one outer position with one inner position on each axis,
- * and the center tap takes the inner position on both.
- *
- * One of the taps has to be bilinear. The inner tap sits between two
- * texels, at texPos1 + w2 / w12, so that it returns the blend of the two
- * inner texels in the proportion the inner weights ask for. A point tap
- * there returns one texel, and the spline is lost.
+ * Approximates Catmull-Rom history reconstruction with five bilinear taps.
+ * The middle two weights on each axis share one bilinear sample position.
+ * The outer corner taps are omitted. The remaining weights sum to one
+ * after normalization.
  */
 float4 SMAAFilmicSample(SMAATexture2D(historyTex), float2 uv) {
     float2 texel = SMAA_RT_METRICS.xy;
@@ -1687,35 +1701,77 @@ float4 SMAAFilmicSample(SMAATexture2D(historyTex), float2 uv) {
  * Blends the current frame with the accumulated history. The history is
  * reprojected by the velocity, so it lands where the pixel used to be. The
  * caller writes the result back into the history target, so the next frame
- * blends against the accumulated content.
+ * blends against the accumulated content. A landing point off the screen
+ * has no history.
  *
- * The caller must pass the frame duration in seconds.
+ * Pass the frame duration in seconds and use linear, clamp-to-edge history
+ * sampling. Seed history from the first current frame and after a cut.
+ * With SMAA_REPROJECTION, keep the speed packed by
+ * SMAANeighborhoodBlendingPS in the alpha of both color buffers. The output
+ * retains the current alpha. As in SMAAResolvePS, this test compares speed
+ * magnitudes only.
  */
 float4 SMAAFilmicResolvePS(float2 texcoord,
                              float frameDuration,
                              SMAATexture2D(currentColorTex),
                              SMAATexture2D(historyColorTex),
-                             SMAATexture2D(velocityTex)) {
+                             SMAATexture2D(velocityTex)
+                             #if SMAA_FILMIC_DEPTH_TEST
+                             , SMAATexture2D(depthTex)
+                             , SMAATexture2D(prevDepthTex)
+                             #endif
+                             ) {
     // Velocity is assumed to be calculated for motion blur, so we need to
     // inverse it for reprojection:
-    float2 velocity = -SMAA_DECODE_VELOCITY(SMAASamplePoint(velocityTex, texcoord).rg);
+    float2 velocity = -SMAA_DECODE_VELOCITY(SMAASampleLevelZeroPoint(velocityTex, texcoord).rg);
 
-    float4 current = SMAASamplePoint(currentColorTex, texcoord);
+    float4 current = SMAASampleLevelZeroPoint(currentColorTex, texcoord);
+    float2 historyUv = texcoord + velocity;
+    if (!(historyUv.x >= 0.0 && historyUv.x <= 1.0 &&
+          historyUv.y >= 0.0 && historyUv.y <= 1.0))
+        return current;
 
-    // Reproject the history and fetch it:
-    float4 history = SMAAFilmicSample(historyColorTex, texcoord + velocity);
+    #if SMAA_FILMIC_DEPTH_TEST
+    float depth = SMAASampleLevelZeroPoint(depthTex, texcoord).r;
+    float previousDepth = SMAASampleLevelZeroPoint(prevDepthTex, historyUv).r;
+    float nearestDepth = min(depth, previousDepth);
+    SMAA_BRANCH
+    if (!(nearestDepth > 0.0 &&
+          abs(previousDepth - depth) <= SMAA_FILMIC_DEPTH_TOLERANCE * nearestDepth))
+        return current;
+    #endif
 
-    // Clamp the history to the current neighborhood, so stale color cannot
-    // survive a frame where the pixel changed:
+    float weight = exp(-frameDuration / SMAA_FILMIC_TIME);
+    #if SMAA_REPROJECTION
+    float2 speedUv = historyUv;
+    #if defined(SMAA_HLSL_3) || defined(SMAA_GLSL_3) || defined(SMAA_GLSL_4)
+    // Read the nearest alpha when point and linear reads share a sampler:
+    float2 texel = SMAA_RT_METRICS.xy;
+    speedUv = min((floor(historyUv / texel) + 0.5) * texel, 1.0 - 0.5 * texel);
+    #endif
+    float previousSpeed = SMAASampleLevelZeroPoint(historyColorTex, speedUv).a;
+    float delta = abs(current.a * current.a - previousSpeed * previousSpeed) / 5.0;
+    weight *= saturate(1.0 - sqrt(delta) * SMAA_REPROJECTION_WEIGHT_SCALE);
+    #endif
+
+    float4 history = SMAAFilmicSample(historyColorTex, historyUv);
+
+    // Clamp history RGB to the current neighborhood:
     #if SMAA_FILMIC_CLAMP
     float3 low = current.rgb;
     float3 high = current.rgb;
+    #if defined(SMAA_HLSL_3) || defined(SMAA_HLSL_4) || defined(SMAA_HLSL_4_1)
     [unroll]
+    #endif
     for (int y = -1; y <= 1; y++) {
+        #if defined(SMAA_HLSL_3) || defined(SMAA_HLSL_4) || defined(SMAA_HLSL_4_1)
         [unroll]
+        #endif
         for (int x = -1; x <= 1; x++) {
-            float3 neighbor = SMAASamplePoint(currentColorTex,
-                                             texcoord + float2(x, y) * SMAA_RT_METRICS.xy).rgb;
+            if (x == 0 && y == 0)
+                continue;
+            float3 neighbor = SMAASampleLevelZeroPoint(currentColorTex,
+                                                      texcoord + float2(x, y) * SMAA_RT_METRICS.xy).rgb;
             low = min(low, neighbor);
             high = max(high, neighbor);
         }
@@ -1723,11 +1779,13 @@ float4 SMAAFilmicResolvePS(float2 texcoord,
     history.rgb = clamp(history.rgb, low, high);
     #endif
 
-    // The history weight decays exponentially with the frame duration:
-    float weight = exp(-frameDuration / SMAA_FILMIC_TIME);
-
+    #if SMAA_REPROJECTION
+    return float4(lerp(current.rgb, history.rgb, weight), current.a);
+    #else
     return lerp(current, history, weight);
+    #endif
 }
+#endif
 
 //-----------------------------------------------------------------------------
 // Separate Multisamples Pixel Shader (Optional Pass)
